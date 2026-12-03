@@ -1,56 +1,36 @@
-// LidAwake — menu bar utility that keeps the Mac (and its network) running with
-// the lid closed, so remote-connected Claude Code and Codex sessions keep working.
+// LidAwake — keeps the Mac (and its network) running with the lid closed, so
+// remote-connected sessions keep working. Lives in the menu bar; its window lets
+// you search for and choose which apps keep the Mac awake in auto mode.
 //
 // Closing the lid forces sleep regardless of IOPM assertions (caffeinate can't
 // stop it), so this toggles the system-wide `pmset -a disablesleep` flag, which
 // needs root. While enabled it also holds system-sleep and network-client
 // assertions so Wi-Fi stays up. The flag is persistent: it is cleared on Quit,
-// on low battery, and (in auto mode) once no watched agent process is left.
+// on low battery, and (in auto mode) once no chosen app or process is left.
 
 import Cocoa
 import IOKit.ps
 import IOKit.pwr_mgt
 import Network
+import ServiceManagement
+import SwiftUI
 
-/// A coding agent auto mode can watch. Its CLI, desktop-app sessions and the
-/// ChatGPT app's Codex host all run under the executable name `process`.
-struct Agent {
-    let name: String
-    let process: String
-    let defaultsKey: String
-    let infoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    let watchItem: NSMenuItem
-
-    init(name: String, process: String) {
-        self.name = name
-        self.process = process
-        defaultsKey = "watch-\(process)"
-        watchItem = NSMenuItem(title: "Watch \(name)", action: #selector(AppDelegate.toggleWatch(_:)), keyEquivalent: "")
-    }
-
-    var watched: Bool {
-        get { UserDefaults.standard.object(forKey: defaultsKey) as? Bool ?? true }
-        nonmutating set { UserDefaults.standard.set(newValue, forKey: defaultsKey) }
-    }
-}
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let toggleItem = NSMenuItem(title: "", action: #selector(toggle), keyEquivalent: "")
-    private let agents = [Agent(name: "Claude Code", process: "claude"), Agent(name: "Codex", process: "codex")]
-    private let networkInfoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let autoItem = NSMenuItem(title: "Auto: Stay Awake While Watched Agents Run", action: #selector(toggleAuto), keyEquivalent: "")
-    private let batteryGuardItem = NSMenuItem(title: "Turn Off Below 15% Battery", action: #selector(toggleBatteryGuard), keyEquivalent: "")
-    private let passwordlessItem = NSMenuItem(title: "Allow Toggling Without Password…", action: #selector(installPasswordless), keyEquivalent: "")
+    private let store = WatchStore.shared
+    private let catalog = AppCatalog()
+    private let status = StatusModel()
+    private var window: NSWindow?
 
     private var assertionIDs: [IOPMAssertionID] = []
     private var timer: Timer?
     private let pathMonitor = NWPathMonitor()
     private var online = true
-    private var agentsGoneSince: Date?
+    private var watchedGoneSince: Date?
+    private var runningWatched: [(item: WatchItem, count: Int)] = []
 
     private let batteryThreshold = 15
-    /// Auto mode waits this long after the last watched agent exits, so a restart doesn't flap the setting.
+    /// Auto mode waits this long after the last chosen app exits, so a restart doesn't flap the setting.
     private let autoOffGrace: TimeInterval = 120
     private let sudoersPath = "/etc/sudoers.d/lidawake"
 
@@ -63,27 +43,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         set { UserDefaults.standard.set(newValue, forKey: "autoMode") }
     }
 
+    private var openedAsLoginItem = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Login items are launched with a "launched as login item" property on the open event.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        openedAsLoginItem = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = makeMainMenu()
+
         let menu = NSMenu()
-        for item in [toggleItem, autoItem, batteryGuardItem, passwordlessItem] { item.target = self }
-        menu.addItem(toggleItem)
-        menu.addItem(.separator())
-        agents.forEach { menu.addItem($0.infoItem) }
-        menu.addItem(networkInfoItem)
-        menu.addItem(.separator())
-        menu.addItem(autoItem)
-        for agent in agents {
-            agent.watchItem.target = self
-            agent.watchItem.indentationLevel = 1
-            menu.addItem(agent.watchItem)
-        }
-        menu.addItem(batteryGuardItem)
-        menu.addItem(passwordlessItem)
-        menu.addItem(.separator())
-        let quitItem = NSMenuItem(title: "Quit LidAwake (Restores Normal Sleep)", action: #selector(quit), keyEquivalent: "q")
-        quitItem.target = self
-        menu.addItem(quitItem)
+        menu.delegate = self
         statusItem.menu = menu
+
+        status.onToggleAwake = { [weak self] in self?.toggle() }
+        status.onSetAutoMode = { [weak self] on in if on != self?.autoMode { self?.toggleAuto() } }
+        status.onSetBatteryGuard = { [weak self] on in self?.batteryGuard = on; self?.refresh() }
+        status.onSetOpenAtLogin = { [weak self] on in self?.setOpenAtLogin(on) }
 
         pathMonitor.pathUpdateHandler = { [weak self] path in
             DispatchQueue.main.async {
@@ -93,48 +71,175 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         pathMonitor.start(queue: .global(qos: .utility))
 
+        let nc = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+            nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.tick() }
+        }
+        NotificationCenter.default.addObserver(forName: .watchListChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.watchedGoneSince = nil
+            self?.tick()
+        }
+
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.tick() }
         tick()
+
+        // Login launches stay in the menu bar; opening the app yourself shows the window.
+        if !openedAsLoginItem { showWindow() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if isSleepDisabled() { setSleepDisabled(false) }
+        releaseAssertions()
+    }
+
+    // MARK: - Window
+
+    @objc func showWindow() {
+        if window == nil {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: SettingsView(status: status, catalog: catalog)))
+            w.title = "LidAwake"
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            w.setContentSize(NSSize(width: 560, height: 660))
+            w.setFrameAutosaveName("LidAwakeMain")
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            if w.frame.origin == .zero { w.center() }
+            window = w
+        }
+        catalog.load()
+        // Show a Dock icon and app menu while the window is open.
+        NSApp.setActivationPolicy(.regular)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    private func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "About LidAwake", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let settings = appMenu.addItem(withTitle: "Settings…", action: #selector(showWindow), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Hide LidAwake", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Quit LidAwake", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editItem.submenu = edit
+        main.addItem(editItem)
+
+        let windowItem = NSMenuItem()
+        let win = NSMenu(title: "Window")
+        win.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        win.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowItem.submenu = win
+        main.addItem(windowItem)
+        NSApp.windowsMenu = win
+        return main
+    }
+
+    // MARK: - Menu bar menu
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let on = isSleepDisabled()
+        add(to: menu, on ? "Allow Sleep (Lid Close Sleeps)" : "Stay Awake with Lid Closed", #selector(toggle))
+        menu.addItem(.separator())
+
+        if store.items.isEmpty {
+            menu.addItem(info("No apps chosen"))
+        } else {
+            let counts = Dictionary(runningWatched.map { ($0.item.id, $0.count) }, uniquingKeysWith: +)
+            for item in store.items.prefix(10) {
+                let n = counts[item.id] ?? 0
+                let state: String
+                switch item.kind {
+                case .app: state = n == 0 ? "not running" : "running"
+                case .process: state = n == 0 ? "not running" : "\(n) process\(n == 1 ? "" : "es") running"
+                }
+                menu.addItem(info("\(item.name): \(state)"))
+            }
+            if store.items.count > 10 { menu.addItem(info("and \(store.items.count - 10) more")) }
+        }
+        menu.addItem(info(online ? "Network: online" : "Network: offline"))
+        menu.addItem(.separator())
+
+        add(to: menu, "Auto: Stay Awake While Chosen Apps Run", #selector(toggleAuto)).state = autoMode ? .on : .off
+        add(to: menu, "Choose Apps…", #selector(showWindow), key: ",")
+        add(to: menu, "Turn Off Below \(batteryThreshold)% Battery", #selector(toggleBatteryGuard)).state = batteryGuard ? .on : .off
+        if !hasPasswordless() {
+            add(to: menu, "Allow Toggling Without Password…", #selector(installPasswordless))
+        }
+        menu.addItem(.separator())
+        add(to: menu, "Quit LidAwake (Restores Normal Sleep)", #selector(quit), key: "q")
+    }
+
+    @discardableResult
+    private func add(to menu: NSMenu, _ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.target = self
+        menu.addItem(item)
+        return item
+    }
+
+    private func info(_ title: String) -> NSMenuItem {
+        NSMenuItem(title: title, action: nil, keyEquivalent: "")
     }
 
     // MARK: - State
 
     /// Reads the live flag so the UI is right even if pmset was changed elsewhere.
     private func isSleepDisabled() -> Bool {
-        let out = run("/usr/bin/pmset", ["-g"]).output
+        let out = Shell.run("/usr/bin/pmset", ["-g"]).output
         return out.split(separator: "\n").contains { line in
             let parts = line.split(whereSeparator: \.isWhitespace)
             return parts.count >= 2 && parts[0] == "SleepDisabled" && parts[1] == "1"
         }
     }
 
-    private func processCount(_ agent: Agent) -> Int {
-        run("/usr/bin/pgrep", ["-x", agent.process]).output.split(separator: "\n").count
-    }
-
-    private func anyWatchedAgentRunning() -> Bool {
-        agents.contains { $0.watched && processCount($0) > 0 }
-    }
-
     private func hasPasswordless() -> Bool {
-        run("/usr/bin/sudo", ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "1"]).status == 0
+        Shell.run("/usr/bin/sudo", ["-n", "-l", "/usr/bin/pmset", "-a", "disablesleep", "1"]).status == 0
+    }
+
+    private func updateRunning() {
+        runningWatched = store.items.map { ($0, $0.runningCount()) }.filter { $0.1 > 0 }
+        var processIDs = Set(runningWatched.filter { $0.item.kind == .process }.map(\.item.id))
+        for known in WatchItem.knownProcesses where !store.contains(known) && known.runningCount() > 0 {
+            processIDs.insert(known.id)
+        }
+        status.runningProcessIDs = processIDs
+        status.runningWatched = runningWatched.map(\.item.name)
     }
 
     private func refresh() {
         let on = isSleepDisabled()
         if on { holdAssertions() } else { releaseAssertions() }
 
-        toggleItem.title = on ? "Allow Sleep (Lid Close Sleeps)" : "Stay Awake with Lid Closed"
-        for agent in agents {
-            let n = processCount(agent)
-            agent.infoItem.title = n == 0 ? "\(agent.name): not running" : "\(agent.name): \(n) process\(n == 1 ? "" : "es") running"
-            agent.watchItem.state = agent.watched ? .on : .off
-            agent.watchItem.isEnabled = autoMode
-        }
-        networkInfoItem.title = online ? "Network: online" : "Network: offline"
-        autoItem.state = autoMode ? .on : .off
-        batteryGuardItem.state = batteryGuard ? .on : .off
-        passwordlessItem.isHidden = hasPasswordless()
+        status.awake = on
+        status.autoMode = autoMode
+        status.batteryGuard = batteryGuard
+        status.openAtLogin = SMAppService.mainApp.status == .enabled
 
         let image = NSImage(systemSymbolName: on ? "cup.and.saucer.fill" : "laptopcomputer", accessibilityDescription: "LidAwake")
         image?.isTemplate = true
@@ -159,16 +264,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = "Auto mode switches the setting while you're away, when no one can type a password. Allow LidAwake to run only `pmset -a disablesleep 0/1` without a password?"
             alert.addButton(withTitle: "Allow…")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn, installSudoersRule() else { return }
+            guard alert.runModal() == .alertFirstButtonReturn, installSudoersRule() else { refresh(); return }
         }
         autoMode.toggle()
-        agentsGoneSince = nil
-        tick()
-    }
-
-    @objc func toggleWatch(_ sender: NSMenuItem) {
-        guard let agent = agents.first(where: { $0.watchItem === sender }) else { return }
-        agent.watched.toggle()
+        watchedGoneSince = nil
         tick()
     }
 
@@ -183,27 +282,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func quit() {
-        if isSleepDisabled() { setSleepDisabled(false) }
-        releaseAssertions()
         NSApp.terminate(nil)
     }
 
+    private func setOpenAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Couldn't change Open at Login"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+        refresh()
+    }
+
     private func tick() {
+        updateRunning()
         let on = isSleepDisabled()
         if batteryGuard, on, let level = batteryLevelOnBattery(), level < batteryThreshold {
             setSleepDisabled(false)
             autoMode = false
             notify("Battery at \(level)% — normal sleep restored.")
         } else if autoMode {
-            if anyWatchedAgentRunning() {
-                agentsGoneSince = nil
+            if !runningWatched.isEmpty {
+                watchedGoneSince = nil
                 if !on { setSleepDisabled(true) }
             } else if on {
-                let since = agentsGoneSince ?? Date()
-                agentsGoneSince = since
+                let since = watchedGoneSince ?? Date()
+                watchedGoneSince = since
                 if Date().timeIntervalSince(since) >= autoOffGrace {
                     setSleepDisabled(false)
-                    agentsGoneSince = nil
+                    watchedGoneSince = nil
                 }
             }
         }
@@ -217,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setSleepDisabled(_ disabled: Bool) -> Bool {
         let value = disabled ? "1" : "0"
         if hasPasswordless() {
-            return run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", value]).status == 0
+            return Shell.run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", value]).status == 0
         }
         return runAsAdmin("/usr/bin/pmset -a disablesleep \(value)")
     }
@@ -275,19 +385,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return cur * 100 / max
         }
         return nil
-    }
-
-    private func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return (-1, "") }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
     private func notify(_ text: String) {
