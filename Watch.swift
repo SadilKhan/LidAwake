@@ -2,6 +2,7 @@
 // catalog of installed apps the settings window searches through.
 
 import Cocoa
+import UniformTypeIdentifiers
 
 enum WatchKind: String, Codable {
     /// A Mac app, matched by bundle identifier against running applications.
@@ -45,11 +46,34 @@ struct WatchItem: Codable, Hashable, Identifiable {
             image = NSWorkspace.shared.icon(forFile: path)
         } else if kind == .app, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: key) {
             image = NSWorkspace.shared.icon(forFile: url.path)
+        } else if kind == .process, let app = Self.appForProcess(key) {
+            image = NSWorkspace.shared.icon(forFile: app.path)
         } else {
-            image = NSImage(systemSymbolName: "terminal", accessibilityDescription: nil) ?? NSImage()
+            image = NSWorkspace.shared.icon(for: .unixExecutable)
         }
         Self.iconCache[id] = image
         return image
+    }
+
+    /// Apps whose icon stands for a command-line tool (first one installed wins).
+    private static let processIconApps: [String: [String]] = [
+        "claude": ["com.anthropic.claudefordesktop"],
+        "codex": ["com.openai.codex", "com.openai.chat"],
+    ]
+
+    /// The app that best represents a process: a known pairing, else an installed app with the same name.
+    private static func appForProcess(_ name: String) -> URL? {
+        for id in processIconApps[name] ?? [] {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) { return url }
+        }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        for dir in ["/Applications", "\(home)/Applications", "/System/Applications"] {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            if let match = entries.first(where: { $0.lowercased() == name.lowercased() + ".app" }) {
+                return URL(fileURLWithPath: dir).appendingPathComponent(match)
+            }
+        }
+        return nil
     }
 
     /// Command-line tools offered in the picker even when they aren't running.
